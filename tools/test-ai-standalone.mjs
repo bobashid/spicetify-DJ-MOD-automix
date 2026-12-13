@@ -930,6 +930,22 @@ await test("clean mode swaps an explicit pick with no lyrics to a clean release"
   assert.equal(second[0].cleanSwap, true);
 });
 
+await test("mute windows stay inside their line and don't bleed onto neighbours", () => {
+  const env = makeEnv();
+  // A sung line with a swear, then an instrumental marker (♪) that ends it, then the next sung
+  // line. The `♪` line must be kept as the anchor: without it the swear line would stretch all
+  // the way to 5000 and the mute would spill across the gap.
+  const lines = [
+    { t: 0, e: 0, w: "all my bitches" },
+    { t: 2000, e: 0, w: "♪" },
+    { t: 5000, e: 0, w: "a clean line with no swears" },
+  ];
+  const wins = env.DJAi._muteWindows(lines);
+  assert.equal(wins.length, 1, "expected exactly one mute window");
+  assert.ok(wins[0].s >= 0, `window started before the line: ${wins[0].s}`);
+  assert.ok(wins[0].e <= 2000, `window bled past the line end into the next line: ${wins[0].e}`);
+});
+
 // ---------------------------------------------------------------------- report
 console.log(`\n${pass} passed, ${failures.length} failed`);
 if (failures.length) {

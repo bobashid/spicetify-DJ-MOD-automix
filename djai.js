@@ -225,9 +225,14 @@ var djai = (function boot() {
           const lyr = r?.lyrics;
           if (!lyr || !Array.isArray(lyr.lines)) return null;
           if (lyr.syncType && lyr.syncType !== "LINE_SYNCED") return null; // no timings → can't mute
-          return lyr.lines
-            .map((l) => ({ t: Number(l.startTimeMs) || 0, e: Number(l.endTimeMs) || 0, w: String(l.words || "") }))
-            .filter((l) => l.w && !/^[♪\s]*$/.test(l.w));
+          // Keep instrumental / symbol lines (♪) as well: they mark where the previous sung line
+          // ends, so a short line isn't stretched across a long gap and over-muted into its
+          // neighbours. They simply never produce a swear window themselves.
+          return lyr.lines.map((l) => ({
+            t: Number(l.startTimeMs) || 0,
+            e: Number(l.endTimeMs) || 0,
+            w: String(l.words || ""),
+          }));
         })
         .catch(() => null),
       sleep(4000).then(() => null),
@@ -237,33 +242,43 @@ var djai = (function boot() {
     return p;
   }
 
-  // Word-level mute windows from line-synced lyrics: spread each line's duration across its words
-  // by length, so we mute the swear itself rather than the whole line.
+  // Word-level mute windows from line-synced lyrics. Each line's duration is shared across its
+  // words by syllable count (a closer proxy for sung length than characters), then the window is
+  // clamped to the line's own start and end and padded only slightly — so a swear is muted, but
+  // the word before it and the word after it are not.
   function muteWindows(lines) {
+    const syl = (s) => Math.max(1, (String(s).toLowerCase().match(/[aeiouy]+/g) || []).length);
     const raw = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (!SWEAR_RE.test(line.w)) continue;
+      const w = String(line.w || "");
+      if (!w || !SWEAR_RE.test(w)) continue;
       const start = line.t;
-      const end = line.e > start ? line.e : lines[i + 1]?.t || start + 2500;
+      const nextStart = lines[i + 1]?.t;
+      const end = line.e > start ? line.e : nextStart > start ? nextStart : start + 2500;
       if (!(end > start)) continue;
-      const words = line.w.split(/\s+/).filter(Boolean);
-      const total = words.reduce((n, w) => n + w.length, 0) || words.length || 1;
+      const words = w.split(/\s+/).filter(Boolean);
+      if (!words.length) continue;
+      const total = words.reduce((n, x) => n + syl(x), 0) || words.length;
       const dur = end - start;
       let cursor = start;
       let marked = false;
       let lo = start;
       let hi = start;
-      for (const w of words) {
-        const share = (w.length / total) * dur;
-        if (SWEAR_RE.test(w)) {
+      for (const word of words) {
+        const share = (syl(word) / total) * dur;
+        if (SWEAR_RE.test(word)) {
           if (!marked) lo = cursor;
           hi = cursor + share;
           marked = true;
         }
         cursor += share;
       }
-      if (marked) raw.push({ s: Math.max(0, lo - 120), e: hi + 160 });
+      if (!marked) continue;
+      // Clamp inside the line; pad just enough for the onset, not enough to catch a neighbour.
+      const s = Math.max(start, lo - 50);
+      const e = Math.min(end, hi + 70);
+      if (e > s) raw.push({ s, e });
     }
     raw.sort((a, b) => a.s - b.s);
     const merged = [];

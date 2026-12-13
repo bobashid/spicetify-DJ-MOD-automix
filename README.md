@@ -313,7 +313,7 @@ For the pairs Spotify has no transition for *at all* (some tracks have no beat g
 
 **Marketplace note:** only extensions installed *through* the Marketplace appear in its Extensions list. A hand-installed `djai.js` runs fine but won't show up as installed there — manage it with `spicetify config extensions`.
 
-`node tools/test-ai-standalone.mjs` runs the headless suite (40 checks) against the same fake player as `tools/preview.html`.
+`node tools/test-ai-standalone.mjs` runs the headless suite (41 checks) against the same fake player as `tools/preview.html`.
 
 ## AI DJ (companion extension, superseded)
 
