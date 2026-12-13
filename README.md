@@ -104,6 +104,30 @@ It installs for your user only (no admin prompt) and keeps your settings, histor
 
 Open **Marketplace** in Spotify's sidebar, go to **Extensions**, search **DJ Mix** and click **Install**. You get mixing and the playbar panel, but not the app page.
 
+### AI DJ, standalone extension (`djai.js`)
+
+This is the one-file AI DJ. It runs on its own — no `djmix.js`, no app — and **never changes your volume**; Spotify's own automix engine does the blend. Install it and leave the older `djmix.js` / `djmix-ai.js` pair disabled (the files can stay on disk). Running them alongside re-introduces the volume handling this replaces.
+
+```powershell
+$dir = "$env:APPDATA\spicetify\Extensions"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest "https://github.com/ranveerthapar025-bit/spicetify-DJ-MOD-automix/releases/latest/download/djai.js" -OutFile "$dir\djai.js"
+spicetify config extensions djai.js
+spicetify apply
+```
+
+On macOS/Linux swap in:
+
+```bash
+mkdir -p ~/.config/spicetify/Extensions
+curl -fsSL https://github.com/ranveerthapar025-bit/spicetify-DJ-MOD-automix/releases/latest/download/djai.js \
+  -o ~/.config/spicetify/Extensions/djai.js
+spicetify config extensions djai.js
+spicetify apply
+```
+
+Then reload Spotify. See [AI DJ (standalone)](#ai-dj-standalone) for what it does. Manually installed extensions never appear in the Marketplace's Extensions list — only Marketplace installs are listed there — so manage this one with `spicetify config extensions`.
+
 ### App, manual install (any OS)
 
 Download **`DJMix-App-<version>.zip`** from the latest release and unzip it so you have `CustomApps/djmix/` inside your Spicetify folder (`%APPDATA%\spicetify` on Windows, `~/.config/spicetify` on macOS/Linux). Then run:
@@ -160,7 +184,7 @@ cd spicetify-DJ-MOD-automix
 powershell -ExecutionPolicy Bypass -File .\deploy.ps1
 ```
 
-`deploy.ps1` copies `djmix.js` into Spicetify's Extensions folder, enables it if it isn't already, and runs `spicetify apply`. It finds the Spicetify CLI even in a terminal opened before Spicetify was installed. Run it again after every edit.
+`deploy.ps1` copies `djai.js` into Spicetify's Extensions folder, enables it, drops `djmix.js` / `djmix-ai.js` from the enabled list, and runs `spicetify apply`. It finds the Spicetify CLI even in a terminal opened before Spicetify was installed. Run it again after every edit.
 
 **Working on the app?** Serve the repo (`python -m http.server`) and open `tools/preview.html`. It runs the real extension and app against a fake Spotify player, so you don't need to restart Spotify. Add `?free=1` to act as a Free account, or `?speed=4` to fast-forward time.
 
@@ -179,9 +203,11 @@ Installed with the installer? Use **Settings → Apps → DJ Mix for Spotify →
 
 ```powershell
 spicetify config custom_apps djmix-
-spicetify config extensions djmix.js-
+spicetify config extensions djmix.js- djmix-ai.js- djai.js-
 spicetify apply
 ```
+
+(`djai.js` is the standalone AI DJ; drop whichever of these you have enabled.)
 
 ## Using it
 
@@ -239,6 +265,41 @@ Spotify's beat-match engine only plays on Premium. On Free, the player silently 
 **What Smooth fade does:** it still asks Spotify's engine for the transition, fades the outgoing song out with an equal-power curve starting at the mix point, skips, starts the next song at the entry point the engine chose (usually past a quiet intro) and fades it in. Spotify's desktop player only plays one song at a time on Free, so two songs can't truly overlap. This is the closest it gets.
 
 Grab the volume slider during a fade and DJ Mix stops and leaves your volume alone. Seek or skip and the volume goes straight back. If Spotify closes mid-fade, your volume is restored the next time it starts.
+
+## AI DJ (standalone)
+
+`djai.js` is self-contained: no `djmix.js`, no app, no other files. It reads the queue, asks Spotify's own automix engine how each candidate would really blend with what's playing, and picks the next track. Then it hands the job to that same engine, which does the beat-matched overlap itself.
+
+The rule that matters: **it never changes your volume.** There is no volume call anywhere in it. The earlier DJ Mix crossfade pair adjusted volume during a fade and could leave it stuck low mid-mix; this one leaves the blend entirely to Spotify's engine, so your volume slider is never touched.
+
+**Blend length.** Spotify's engine quietly ranks several transitions for each pair — its default 4-bar handover plus longer **8- and 16-bar** versions, up to its ~35s cap — and it scores the short ones higher. `djai.js` reads that whole ranking and, in **Auto** (the default), takes the *longest* blend that still keeps most of the engine's top score (60% or better). So the default outcome is a real, sustained mix rather than the 4-bar handover the engine would pick on its own. Pin a length with the panel's **blend length** select: Auto (longest good blend), 4 bars (~7s), 8 bars (~15s) or 16 bars (~30s). Not every pair offers 16 bars — some top out at 8, and tracks with no beat grid get no blend at all — so `djai.js` also reports each pair's ceiling and prefers pairs that can actually mix. Longer blends start earlier in the outgoing song and commit later, so the picker is asked for its choice earlier and the landing watch waits for the full overlap.
+
+- **Without an API key** a local planner ranks candidates by **BPM, harmonic key (Camelot), energy and overall vibe** — plus how cleanly Spotify can blend the pair — so the picks work offline. Mixing wins ties: a pair with a long beat-matched overlap outranks a shorter one, and a track Spotify can't blend at all drops to the bottom while auto-mix is on, so "song after another" becomes a last resort rather than the default.
+- **With an API key** a tool-calling model makes the call and explains it in one line. The panel takes a key, a model chain and a **provider base URL**, so any OpenAI-compatible endpoint works — [Surplus Intelligence](https://api.surplusintelligence.ai), [OpenRouter](https://openrouter.ai), OpenAI, Gemini's compat endpoint, or your own. Requests go straight from your Spotify client to the provider.
+- The playbar gets an **AI DJ** button (`Ctrl+Alt+A`).
+- Enable it on its own: `djai.js` should be in `spicetify config extensions`; `djmix.js` and `djmix-ai.js` should **not** be. Leave them disabled — running the DJ Mix pair alongside brings the volume handling back.
+
+**Blend vs. queue, honestly.** Spotify's automix engine only transitions *context* tracks — the ones in the playlist or album you pressed play on. So:
+
+| Next track is… | What `djai.js` does | What you hear |
+| :-- | :-- | :-- |
+| the literal next playlist track | nothing extra — the engine mixes it at the mix point | a true beat-matched overlap |
+| a different pick | queues it, then fires the engine's transition at the chosen mix point | a real beat-timed blend, 16 bars (~30s) in Auto when the pair allows it |
+| a track Spotify can't beat-match | queues it, then fires the engine's crossfade | a short smooth fade, not a hard cut |
+
+The panel labels each pick `beat-matched` or `smooth` instead of promising a blend it can't deliver.
+
+**`returnToContext` is off by default.** Staying in automix mode after a blend and chaining the next transition from there sounds seamless; handing control back to the normal player on every mix stuttered, and skipping by the preview's internal uid dropped playback back to the old track from position 0. Off is the default, so the blend lands and keeps chaining. Turn it on only if you want control handed back after each mix and can live with seek/skip jumping.
+
+**Marketplace note:** only extensions installed *through* the Marketplace appear in its Extensions list. A hand-installed `djai.js` runs fine but won't show up as installed there — manage it with `spicetify config extensions`.
+
+`node tools/test-ai-standalone.mjs` runs the headless suite (22 checks) against the same fake player as `tools/preview.html`.
+
+## AI DJ (companion extension, superseded)
+
+The older `djmix-ai.js` does the same *picking* job but only as a companion to `djmix.js`, and it shares that extension's fade engine — the one that adjusted volume. It's kept for reference; prefer the standalone `djai.js` above. Install it with `spicetify config extensions djmix.js djmix-ai.js && spicetify apply`.
+
+`node tools/test-ai.mjs` runs the companion's headless suite (19 checks) against the same fake player.
 
 ## How it works
 

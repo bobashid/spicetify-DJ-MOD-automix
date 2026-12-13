@@ -8,6 +8,8 @@
   Preview the DJ Mix app outside Spotify, against a fake Spicetify player.
   Serve the repo root (e.g. `npx serve .` or `python -m http.server`) and open /tools/preview.html.
   ?free=1 pretends to be a Spotify Free account. The fake player really plays: time runs, songs change, volume fades.
+  Open the browser console and call DJAi.openPanel() to try the AI companion (it has no queue API here, so
+  picking a card reports the graceful failure instead of queueing).
 -->
 <link rel="stylesheet" href="../app/style.css">
 <style>
@@ -102,6 +104,7 @@
 })();
 </script>
 <script src="../djmix.js"></script>
+<script src="../djmix-ai.js"></script>
 <script src="../app/index.js"></script>
 <script>
   ReactDOM.render(render(), document.getElementById("root"));
