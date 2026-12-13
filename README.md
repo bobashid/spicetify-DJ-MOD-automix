@@ -268,7 +268,7 @@ Grab the volume slider during a fade and DJ Mix stops and leaves your volume alo
 
 ## AI DJ (standalone)
 
-`djai.js` is self-contained: no `djmix.js`, no app, no other files. It reads the queue — your up-next list *and* anything you've explicitly queued — asks Spotify's own automix engine how each candidate would really blend with what's playing, and picks the next track. Then it hands the job to that same engine, which does the beat-matched overlap itself.
+`djai.js` is self-contained: no `djmix.js`, no app, no other files. It reads the queue — your up-next list *and* anything you've explicitly queued — and, unless you turn it off, widens the search to Spotify's recommender and your liked songs so a short queue never starves the picker. It asks Spotify's own automix engine how each candidate would really blend with what's playing, and picks the next track. Then it hands the job to that same engine, which does the beat-matched overlap itself.
 
 The rule that matters: **it never changes your volume.** There is no volume call anywhere in it. The earlier DJ Mix crossfade pair adjusted volume during a fade and could leave it stuck low mid-mix; this one leaves the blend entirely to Spotify's engine, so your volume slider is never touched.
 
@@ -279,6 +279,12 @@ The rule that matters: **it never changes your volume.** There is no volume call
 - The playbar gets an **AI DJ** button (`Ctrl+Alt+A`).
 - Enable it on its own: `djai.js` should be in `spicetify config extensions`; `djmix.js` and `djmix-ai.js` should **not** be. Leave them disabled — running the DJ Mix pair alongside brings the volume handling back.
 
+### Where picks come from (and why they don't loop)
+
+By default `djai.js` looks wider than the queue: it asks Spotify's recommender for the current playlist/album and shuffles through your liked songs, so a short queue never runs dry. Queue tracks still come first — discovery tracks only fill the rest, and only when the queue doesn't already cover them. Untick **pull picks from Spotify, not just the queue** in the panel to stay queue-only.
+
+To stop the planner circling back on the same handful of songs, every track that reaches the decks is remembered in `localStorage` (`djai:recent`, the last 24) and the most recent 12 are held out of the candidate pool for a while. So the AI keeps moving forward through your music instead of re-picking what it just played, even across a long session or a page reload.
+
 **Blend vs. queue, honestly.** Spotify's automix engine only transitions *context* tracks — the ones in the playlist or album you pressed play on. So:
 
 | Next track is… | What `djai.js` does | What you hear |
@@ -287,7 +293,7 @@ The rule that matters: **it never changes your volume.** There is no volume call
 | a different pick | queues it, then fires the engine's transition at the chosen mix point | a real beat-timed blend, 16 bars (~30s) in Auto when the pair allows it |
 | a track Spotify can't beat-match | queues it, turns your crossfade on and jumps in at the entry point | a soft handover, not a hard cut |
 
-The panel labels each pick `mix` or `fade` instead of promising a blend it can't deliver.
+The panel labels each pick `mix` or `fade` instead of promising a blend it can't deliver. **Blend now** jumps to that pair's mix point and fires immediately, so you don't have to wait out the track.
 
 ### AI DJ on Free accounts
 
@@ -299,7 +305,7 @@ For the pairs Spotify has no transition for *at all* (some tracks have no beat g
 
 **Marketplace note:** only extensions installed *through* the Marketplace appear in its Extensions list. A hand-installed `djai.js` runs fine but won't show up as installed there — manage it with `spicetify config extensions`.
 
-`node tools/test-ai-standalone.mjs` runs the headless suite (30 checks) against the same fake player as `tools/preview.html`.
+`node tools/test-ai-standalone.mjs` runs the headless suite (36 checks) against the same fake player as `tools/preview.html`.
 
 ## AI DJ (companion extension, superseded)
 

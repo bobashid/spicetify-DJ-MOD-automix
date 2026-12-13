@@ -76,7 +76,7 @@ const SONGS = [
   images: [{ url: `https://picsum.photos/seed/djai${i}/300/300`, label: "large" }],
 }));
 
-function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false, product = "premium" } = {}) {
+function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false, product = "premium", wide = null } = {}) {
   const ctx = {
     console,
     setTimeout,
@@ -114,6 +114,7 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     insertWorks: true,
     addToQueueCalls: 0,
     transitions: [], // native blends that fired
+    seeks: [], // seekTo calls (mix-now jump, handover intro skip)
     playCalls: [], // A.play() calls carrying a skipTo (the hand-back)
     volumeCalls: 0, // the whole point: must stay 0
   };
@@ -167,6 +168,17 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     Platform: {
       History: { push() {} },
       ProductStateAPI: { getValues: async () => ({ type: product, product }) },
+      // Spotify-wide discovery. `wide.recommended` mirrors PlaylistAPI.getRecommendedTracks and
+      // `wide.liked` mirrors LibraryAPI.getTracks — both carry album.largeImageUrl (no images[]).
+      PlaylistAPI: {
+        getRecommendedTracks: async () => (wide?.recommended || []).map((t) => ({ ...t, artists: t.artists || [] })),
+      },
+      LibraryAPI: {
+        getTracks: async ({ offset = 0, limit = 20 } = {}) => {
+          const all = wide?.liked || [];
+          return { items: all.slice(offset, offset + limit), offset, limit, totalLength: all.length };
+        },
+      },
       SettingsAPI: {
         playback: {
           audioCrossfade: setting(
@@ -205,7 +217,10 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
           play.paused = false;
         },
         pause: async () => (play.paused = true),
-        seekTo: async (ms) => (play.pos = ms),
+        seekTo: async (ms) => {
+          play.seeks.push(ms);
+          play.pos = ms;
+        },
         skipToNext: async () => {
           play.idx = (play.idx + 1) % order().length;
           play.pos = 0;
@@ -317,6 +332,15 @@ async function test(name, fn) {
   }
 }
 const uriOf = (name) => SONGS.find((s) => s.name === name).uri;
+// A discovery track in the shape PlaylistAPI.getRecommendedTracks / LibraryAPI.getTracks return:
+// no images[] array, just album.largeImageUrl (which ref()/imageOf must fall back to).
+const wideTrack = (slug, name, artist) => ({
+  uri: `spotify:track:wide${slug}`,
+  name,
+  artists: [{ name: artist }],
+  album: { largeImageUrl: `https://picsum.photos/seed/djai-${slug}/300/300` },
+  duration: { milliseconds: 200000 },
+});
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const toolCall = (args, name = "choose_next_track") => ({
   choices: [{ message: { tool_calls: [{ type: "function", function: { name, arguments: JSON.stringify(args) } }] } }],
@@ -582,6 +606,32 @@ await test("auto-mix fires the native blend at the mix point, lands, and hands b
   env.DJAi.set("enabled", false);
 });
 
+await test("Blend now jumps to the mix point before firing, not the top of the track", async () => {
+  const env = makeEnv(); // playhead parked at 150000, mix point at 192000
+  await env.DJAi.refresh(true);
+  const pick = env.DJAi.picks[0];
+  assert.ok(pick.overlapStartMs > env.play.pos, "pick should have a mix point ahead of the playhead");
+
+  assert.equal(await env.DJAi.mixNow(), true);
+
+  assert.ok(env.play.seeks.length >= 1, "Blend now never sought to the mix point");
+  const jump = env.play.seeks[0];
+  assert.ok(
+    Math.abs(jump - (pick.overlapStartMs - 1500)) < 200,
+    `Blend now sought to ${jump}, expected just before ${pick.overlapStartMs}`,
+  );
+  assert.equal(env.play.transitions.length, 1, "the blend did not fire after the jump");
+  assert.equal(env.play.volumeCalls, 0, "touched the player volume");
+});
+
+await test("Blend now at the mix point fires without seeking backwards", async () => {
+  const env = makeEnv({ pos: 192000 });
+  await env.DJAi.refresh(true);
+  assert.equal(await env.DJAi.mixNow(), true);
+  assert.equal(env.play.seeks.length, 0, "should not seek when already at the mix point");
+  assert.equal(env.play.transitions.length, 1, "the blend did not fire");
+});
+
 await test("degrades to queueing when the build has no beat-match engine", async () => {
   const env = makeEnv({ noEngine: true });
   assert.equal(env.DJAi.canBlend, false);
@@ -736,6 +786,52 @@ await test("assist leaves an already-on crossfade on when disabled", async () =>
   env.DJAi.set("enabled", false);
   await wait(60);
   assert.equal(env.xfade.on, true, "a crossfade the user already had must survive");
+});
+
+await test("recent history keeps just-played tracks out of the pool", async () => {
+  // Everything after the now-playing song has already played except Golden Hour.
+  const blocked = SONGS.slice(1, 7).map((s) => s.uri); // Glass Hearts .. Night Swim
+  const env = makeEnv({ store: { "djai:recent": JSON.stringify(blocked) } });
+  const picks = await env.DJAi.refresh(true);
+  assert.equal(picks.length, 1, `expected only the one un-played track, got ${picks.length}`);
+  assert.equal(picks[0].uri, uriOf("Golden Hour"));
+  assert.ok(!picks.some((p) => blocked.includes(p.uri)), "a recently played track was re-picked");
+});
+
+await test("wide discovery fills picks from Spotify when the queue is short", async () => {
+  const wide = {
+    recommended: [
+      wideTrack("r1", "Comet Tail", "Sable"),
+      wideTrack("r2", "Low Tide", "Marlowe"),
+      wideTrack("r3", "Static Bloom", "Vesper"),
+    ],
+  };
+  const env = makeEnv({ wide });
+  env.play.mode = "empty"; // nothing queued after this song
+  const picks = await env.DJAi.refresh(true);
+  assert.equal(picks.length, 3, `expected 3 discovery picks, got ${picks.length}`);
+  assert.ok(picks.every((p) => p.wide), "discovery picks should be flagged wide");
+  assert.ok(picks.every((p) => p.image.startsWith("https://")), "album.largeImageUrl should become the art");
+});
+
+await test("turn discovery off and it stays queue-only", async () => {
+  const wide = { recommended: [wideTrack("r1", "Comet Tail", "Sable")] };
+  const env = makeEnv({ wide });
+  env.DJAi.set("wideDiscovery", false);
+  env.play.mode = "empty";
+  const picks = await env.DJAi.refresh(true);
+  assert.equal(picks.length, 0, "no queue and discovery off means nothing to pick");
+  assert.equal(env.DJAi.error, "nothing queued after this song");
+});
+
+await test("no loop: a freshly played track drops out of the next refresh", async () => {
+  const env = makeEnv({ withRanked: true });
+  const first = await env.DJAi.refresh(true);
+  const repeat = first[0]; // the planner's top pick
+  env.DJAi.remember(repeat.uri); // simulate it landing and being recorded as played
+  const again = await env.DJAi.refresh(true);
+  assert.ok(!again.some((p) => p.uri === repeat.uri), "the same song was suggested twice in a row");
+  assert.ok(env.DJAi._recent.includes(repeat.uri), "history should contain the played track");
 });
 
 // ---------------------------------------------------------------------- report

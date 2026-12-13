@@ -55,6 +55,7 @@ var djai = (function boot() {
     returnToContext: false, // leave Spotify in automix mode after a blend (hand-back is unreliable)
     xfadeAssist: true, // when there is no blend, turn on Spotify's own crossfade for a soft handover
     tightHandover: true, // when there is no blend, jump in at the entry point instead of waiting out the song
+    wideDiscovery: true, // beyond the queue, draw from Spotify's recommender and liked songs
   };
   const loadJSON = (k, f) => {
     try {
@@ -152,7 +153,13 @@ var djai = (function boot() {
   const imageOf = (item) => {
     const list = item?.images || item?.album?.images || [];
     const pick = list.find((i) => /large|xlarge/i.test(i.label || "")) || list[list.length - 1] || list[0];
-    const url = pick?.url || item?.metadata?.image_large_url || item?.metadata?.image_url || "";
+    const url =
+      pick?.url ||
+      item?.album?.largeImageUrl ||
+      item?.album?.imageUrl ||
+      item?.metadata?.image_large_url ||
+      item?.metadata?.image_url ||
+      "";
     return url.startsWith("spotify:image:") ? `https://i.scdn.co/image/${url.slice(14)}` : url;
   };
   const ref = (item) =>
@@ -168,11 +175,36 @@ var djai = (function boot() {
         }
       : null;
 
+  // ---------------------------------------------------------------- recent history
+  // A picker that only looks forward loops: the same best-scoring track wins again as soon as
+  // the song changes. Remember what has played and keep it out of the pool for a while.
+  const RECENT_KEY = "djai:recent";
+  const RECENT_MAX = 24; // remembered uris...
+  const RECENT_SKIP = 12; // ...and how many of the newest to keep out of the pool
+  let recent = (() => {
+    try {
+      const v = JSON.parse(S.LocalStorage.get(RECENT_KEY) || "[]");
+      return Array.isArray(v) ? v.filter(isTrack) : [];
+    } catch {
+      return [];
+    }
+  })();
+  function remember(uri) {
+    if (!isTrack(uri) || recent[0] === uri) return;
+    recent = [uri, ...recent.filter((u) => u !== uri)].slice(0, RECENT_MAX);
+    try {
+      S.LocalStorage.set(RECENT_KEY, JSON.stringify(recent));
+    } catch {}
+  }
+
   // ------------------------------------------------------- Spotify's own engine
 
   const previewActive = () => {
     try {
-      return !!M?.isTransitionPreviewActive();
+      // The preview flag lives on _transitionAPI in the client build; older builds expose it
+      // on PlaylistMixingAPI directly. Either way, a false answer means the engine is quiet.
+      const api = M?._transitionAPI || M;
+      return !!(api?.isTransitionPreviewActive?.() ?? false);
     } catch {
       return false;
     }
@@ -482,7 +514,7 @@ Rules:
 7. Program for flow: keep bpm close to now_playing (a clean half or double is fine), prefer a harmonically compatible key (same Camelot number, or \u00b11, or the relative major/minor), and let energy rise gently rather than jump. Weigh bpm, key, energy and overall vibe, not just whether the pair beat-matches.
 8. Mix, don't hand over: overlap_bars is the blend length Spotify will actually render for that pair (up to max_bars, ~16 bars = 30s). A longer overlap is a real sustained mix; all else close, prefer the pair with the bigger overlap_bars. A pair with can_mix=false plays next song-after-song — avoid it unless nothing else works.`;
 
-  /** Upcoming tracks, de-duplicated, minus the one playing. */
+  /** Upcoming tracks, de-duplicated, minus the one playing and anything played recently. */
   async function pool(st) {
     const current = st?.item?.uri;
     let items = [...(st?.nextItems || [])];
@@ -497,9 +529,71 @@ Rules:
       const t = ref(item);
       if (!t || seen.has(t.uri)) continue;
       seen.add(t.uri);
-      out.push(t);
+      out.push({ ...t, fromQueue: true });
     }
-    return out.slice(0, 12).map((t, i) => ({ ...t, next: i === 0 }));
+    // Keep the newest picks out of the pool so a deterministic planner can't loop on them.
+    const skip = Math.min(RECENT_SKIP, recent.length);
+    const blocked = new Set(recent.slice(0, skip));
+    let list = out.filter((t) => !blocked.has(t.uri));
+    if (!list.length) list = out.filter((t) => !recent.slice(0, 2).includes(t.uri));
+    if (!list.length) list = out; // never dead-end on a tiny queue
+    return list.slice(0, 12).map((t, i) => ({ ...t, next: i === 0 }));
+  }
+
+  // Wider than the queue: Spotify's recommender for the current context plus a shuffle through
+  // liked songs. Cached briefly per context so a burst of refreshes doesn't hammer the API.
+  const wideCache = { at: 0, ctx: "", items: [] };
+  async function wideCandidates(st, current) {
+    if (!settings.wideDiscovery) return [];
+    const ctx = st?.context?.uri || current.uri;
+    if (wideCache.ctx === ctx && Date.now() - wideCache.at < 45000) return wideCache.items;
+
+    const seen = new Set([current.uri, ...recent]);
+    const found = [];
+    const push = (it) => {
+      const t = ref(it);
+      if (!t || seen.has(t.uri)) return;
+      seen.add(t.uri);
+      found.push({ ...t, wide: true });
+    };
+
+    try {
+      if (typeof P?.PlaylistAPI?.getRecommendedTracks === "function") {
+        const rec = await Promise.race([
+          P.PlaylistAPI.getRecommendedTracks(ctx, null, 20),
+          sleep(2500).then(() => null),
+        ]);
+        for (const it of rec || []) push(it);
+      }
+    } catch (e) {
+      log("recommender unavailable", String(e && e.message ? e.message : e));
+    }
+
+    if (found.length < 8) {
+      try {
+        if (typeof P?.LibraryAPI?.getTracks === "function") {
+          const offset = Math.floor(Math.random() * 150);
+          let page = await Promise.race([
+            P.LibraryAPI.getTracks({ offset, limit: 20 }),
+            sleep(2500).then(() => null),
+          ]);
+          if (!page?.items?.length && offset) {
+            page = await Promise.race([
+              P.LibraryAPI.getTracks({ offset: 0, limit: 20 }),
+              sleep(2500).then(() => null),
+            ]);
+          }
+          for (const it of page?.items || []) push(it.track || it);
+        }
+      } catch (e) {
+        log("liked songs unavailable", String(e && e.message ? e.message : e));
+      }
+    }
+
+    wideCache.at = Date.now();
+    wideCache.ctx = ctx;
+    wideCache.items = found.slice(0, 10);
+    return wideCache.items;
   }
 
   /** Ask Spotify's own engine how each pair would actually blend. */
@@ -649,6 +743,7 @@ Rules:
     s += Math.min(20, (c.bars || 0) / 1.2);
     if (c.maxBars && c.maxBars > c.bars) s += Math.min(4, (c.maxBars - c.bars) / 4);
     if (settings.autoMix && c.canMix === false) s -= 30;
+    if (c.wide) s -= 1; // tie-break: prefer what you explicitly queued over discovery
     if (c.entryS != null) s += Math.min(4, c.entryS / 4);
     // Musicality: BPM proximity, harmonic key match, a gentle energy arc, matching vibe (mode).
     if (c.bpmScore != null) s += c.bpmScore * 12;
@@ -784,9 +879,14 @@ Rules:
     lastError = "";
     inflight = (async () => {
       const base = await pool(st);
-      const candidates = await enrich(current.uri, base);
+      // Widen beyond the queue so the picker never runs dry (and never loops on the same few
+      // tracks). Queue entries stay first; discovery fills the rest of the candidate set.
+      const wide = await wideCandidates(st, current);
+      const seen = new Set(base.map((t) => t.uri));
+      const merged = base.concat(wide.filter((t) => !seen.has(t.uri))).slice(0, 16);
+      const candidates = await enrich(current.uri, merged);
       if (!candidates.length) {
-        lastError = "nothing queued after this song";
+        lastError = base.length ? "nothing blendable from the queue" : "nothing queued after this song";
         picks = [];
         return picks;
       }
@@ -854,22 +954,33 @@ Rules:
     if (landing) clearInterval(landing);
     const t0 = Date.now();
     const maxWait = waitMs || 12000;
+    // A real preview keeps rendering past the nominal length on long blends; only call it
+    // ignored once the engine has gone quiet, never while it is still playing track_b.
+    const hardCap = t0 + maxWait + 90000;
     landing = setInterval(async () => {
       const st = state();
-      const done = !st || st.item?.uri === pick.uri || Date.now() - t0 > maxWait;
-      if (!done) return;
-      clearInterval(landing);
-      landing = null;
       if (st?.item?.uri === pick.uri) {
+        clearInterval(landing);
+        landing = null;
+        remember(pick.uri);
         if (settings.returnToContext) await sleep(2500); // let the overlap finish
         if (settings.returnToContext) await returnToContext(ctxUri, ref(st?.item) || pick);
         note(`🎧 ${pick.name} is up`);
-      } else {
-        lastError = "Spotify ignored the blend";
-        firedFor = "";
-        note("AI DJ: Spotify ignored that blend — the track still plays next.");
-        render();
+        return;
       }
+      if (!st) {
+        clearInterval(landing);
+        landing = null;
+        return;
+      }
+      if (previewActive() && Date.now() < hardCap) return; // still blending
+      if (Date.now() - t0 <= maxWait) return;
+      clearInterval(landing);
+      landing = null;
+      lastError = "Spotify ignored the blend";
+      firedFor = "";
+      note("AI DJ: Spotify ignored that blend — the track still plays next.");
+      render();
     }, 500);
   }
 
@@ -886,6 +997,7 @@ Rules:
       return false;
     }
     chosen = pick;
+    remember(pick.uri);
     if (settings.tightHandover) {
       try {
         await A.skipToNext();
@@ -902,7 +1014,7 @@ Rules:
   }
 
   /** Queue the pick, then fire Spotify's native blend into it. */
-  async function blend(pick) {
+  async function blend(pick, prepared) {
     const st = state();
     const current = ref(st?.item);
     if (!pick || !current || firedFor === current.uri) return false;
@@ -912,8 +1024,8 @@ Rules:
       return handOver(pick);
     }
     let ranked = null;
-    if (canRank) ranked = await getRanked(current.uri, pick.uri);
-    const picked = pickRecipeFromRanked(ranked, settings.mixBars);
+    if (!prepared && canRank) ranked = await getRanked(current.uri, pick.uri);
+    const picked = prepared || pickRecipeFromRanked(ranked, settings.mixBars);
     // Hand the engine only the fields it encodes; the rest of `picked` is planner metadata.
     const tr = (picked && { overlap: picked.overlap, preset: picked.preset }) || (await getRecipe(current.uri, pick.uri));
     const ov = tr?.overlap;
@@ -968,7 +1080,26 @@ Rules:
       return false;
     }
     firedFor = ""; // allow an explicit override
-    return blend(pick);
+    const st = state();
+    const current = ref(st?.item);
+    if (!current || !canBlend) return blend(pick);
+
+    // Resolve the transition first so we know the real mix point (a 16-bar blend starts well
+    // before the engine's default 4-bar one), then jump to it. Firing from the top of a long
+    // track would otherwise start a preview that runs for the rest of the song.
+    let prepared = null;
+    if (canRank) prepared = pickRecipeFromRanked(await getRanked(current.uri, pick.uri), settings.mixBars);
+    const tr = prepared || (await getRecipe(current.uri, pick.uri));
+    const at = (tr?.overlap?.startAMs || pick.overlapStartMs || 0) - 1500;
+    if (at > 0 && posOf(st) < at - 1000) {
+      try {
+        await A.seekTo(Math.round(at));
+        await sleep(300);
+      } catch (e) {
+        log("mix-now seek failed", e);
+      }
+    }
+    return blend(pick, prepared);
   }
 
   // -------------------------------------------------------------------- loop
@@ -982,6 +1113,9 @@ Rules:
 
     if (current.uri !== lastUri) {
       lastUri = current.uri;
+      // Every track that reaches the decks is history now, so it drops out of the pool for a
+      // while. This is what stops the planner from circling back to a song it just played.
+      remember(current.uri);
       picks = [];
       picksFor = "";
       deadline = 0;
@@ -1117,11 +1251,13 @@ Rules:
           <option value="16"${settings.mixBars === 16 ? " selected" : ""}>16 bars</option>
         </select>
         <button id="djai-refresh">Refresh</button>
-        <button id="djai-mix" class="primary">Blend now</button>
+        <button id="djai-mix" class="primary" title="Jump to the mix point and blend now">Blend now</button>
       </div>
       <div class="bar">
         <label class="chk"><input id="djai-xfade" type="checkbox"${settings.xfadeAssist ? " checked" : ""}>
           crossfade assist for pairs Spotify can't mix</label>
+        <label class="chk"><input id="djai-wide" type="checkbox"${settings.wideDiscovery ? " checked" : ""}>
+          pull picks from Spotify, not just the queue</label>
       </div>
       <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s).${
         canBlend ? "" : " Blending needs Spotify's beat-match engine."
@@ -1165,6 +1301,13 @@ Rules:
       saveSettings();
       if (settings.enabled) (settings.xfadeAssist ? assistOn() : assistOff());
       refresh(true);
+    });
+    host.querySelector("#djai-wide")?.addEventListener("change", (e) => {
+      settings.wideDiscovery = !!e.target.checked;
+      saveSettings();
+      wideCache.at = 0; // drop the cache so the change takes effect immediately
+      refresh(true);
+      toast(settings.wideDiscovery ? "Discovering beyond the queue" : "Queue only");
     });
     host.querySelector("#djai-save")?.addEventListener("click", () => {
       settings.apiKey = key.value.trim();
@@ -1295,6 +1438,10 @@ Rules:
     _ranked: getRanked,
     _pickRecipe: pickRecipeFromRanked,
     _handOver: handOver,
+    remember,
+    get _recent() {
+      return [...recent];
+    },
     _product: () => productType,
     _xfade: xfadeGet,
     _assist: { on: assistOn, off: assistOff },
