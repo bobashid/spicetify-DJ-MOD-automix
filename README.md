@@ -268,7 +268,7 @@ Grab the volume slider during a fade and DJ Mix stops and leaves your volume alo
 
 ## AI DJ (standalone)
 
-`djai.js` is self-contained: no `djmix.js`, no app, no other files. It reads the queue, asks Spotify's own automix engine how each candidate would really blend with what's playing, and picks the next track. Then it hands the job to that same engine, which does the beat-matched overlap itself.
+`djai.js` is self-contained: no `djmix.js`, no app, no other files. It reads the queue — your up-next list *and* anything you've explicitly queued — asks Spotify's own automix engine how each candidate would really blend with what's playing, and picks the next track. Then it hands the job to that same engine, which does the beat-matched overlap itself.
 
 The rule that matters: **it never changes your volume.** There is no volume call anywhere in it. The earlier DJ Mix crossfade pair adjusted volume during a fade and could leave it stuck low mid-mix; this one leaves the blend entirely to Spotify's engine, so your volume slider is never touched.
 
