@@ -946,6 +946,35 @@ await test("mute windows stay inside their line and don't bleed onto neighbours"
   assert.ok(wins[0].e <= 2000, `window bled past the line end into the next line: ${wins[0].e}`);
 });
 
+await test("a mute window never covers the clean words around the swear", () => {
+  const env = makeEnv();
+  // Seven one-syllable words over 900 ms => 900/7 ≈ 128.6 ms each, so "fuck" (index 3) is
+  // estimated to occupy [385.7, 514.3]. "then" ends at 385.7 and "and" starts at 514.3, so the
+  // window has to sit strictly between them or one of those words gets muted.
+  const lines = [
+    { t: 0, e: 0, w: "intro and then fuck and then outro" },
+    { t: 900, e: 0, w: "and" },
+  ];
+  const wins = env.DJAi._muteWindows(lines);
+  assert.equal(wins.length, 1, "expected one window for the single swear");
+  const share = 900 / 7; // one syllable per word
+  const swearStart = 3 * share; // "then" ends here
+  const swearEnd = 4 * share; // "and" starts here
+  assert.ok(wins[0].s >= swearStart - 0.001, `window crept into "then": ${wins[0].s}`);
+  assert.ok(wins[0].e <= swearEnd + 0.001, `window crept into "and": ${wins[0].e}`);
+});
+
+await test("a clean word between two swears stays audible", () => {
+  const env = makeEnv();
+  // Three one-syllable words over 300 ms => 100 ms each. "fuck" is [0,100], the clean "and" is
+  // [100,200], "shit" is [200,300]. One first-to-last window would swallow "and" entirely.
+  const lines = [{ t: 0, e: 0, w: "fuck and shit" }, { t: 300, e: 0, w: "outro" }];
+  const wins = env.DJAi._muteWindows(lines);
+  assert.equal(wins.length, 2, "each swear run should get its own window");
+  assert.ok(wins[0].e <= 100.001, `first window covered "and": ${wins[0].e}`);
+  assert.ok(wins[1].s >= 199.999, `second window covered "and": ${wins[1].s}`);
+});
+
 // ---------------------------------------------------------------------- report
 console.log(`\n${pass} passed, ${failures.length} failed`);
 if (failures.length) {

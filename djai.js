@@ -243,9 +243,13 @@ var djai = (function boot() {
   }
 
   // Word-level mute windows from line-synced lyrics. Each line's duration is shared across its
-  // words by syllable count (a closer proxy for sung length than characters), then the window is
-  // clamped to the line's own start and end and padded only slightly — so a swear is muted, but
-  // the word before it and the word after it are not.
+  // words by syllable count (a closer proxy for sung length than characters).
+  //
+  // Word onsets here are only estimates, so two rules keep a mute from stealing a neighbour:
+  //  - a run of adjacent swears becomes one span, so clean words *between* two swears stay audible
+  //    instead of being swallowed by a single first-word-to-last-word window;
+  //  - each span is pulled inward by a few ms rather than padded outward; padding outward is
+  //    exactly what clips the word before and after it, and 30 ms off the swear is inaudible.
   function muteWindows(lines) {
     const syl = (s) => Math.max(1, (String(s).toLowerCase().match(/[aeiouy]+/g) || []).length);
     const raw = [];
@@ -262,23 +266,28 @@ var djai = (function boot() {
       const total = words.reduce((n, x) => n + syl(x), 0) || words.length;
       const dur = end - start;
       let cursor = start;
-      let marked = false;
-      let lo = start;
-      let hi = start;
+      let runLo = null; // start of the current adjacent run of swears
+      let runHi = null; // end of the last swear in that run
+      const spans = [];
       for (const word of words) {
         const share = (syl(word) / total) * dur;
         if (SWEAR_RE.test(word)) {
-          if (!marked) lo = cursor;
-          hi = cursor + share;
-          marked = true;
+          if (runLo === null) runLo = cursor;
+          runHi = cursor + share;
+        } else if (runLo !== null) {
+          spans.push([runLo, runHi]);
+          runLo = runHi = null;
         }
         cursor += share;
       }
-      if (!marked) continue;
-      // Clamp inside the line; pad just enough for the onset, not enough to catch a neighbour.
-      const s = Math.max(start, lo - 50);
-      const e = Math.min(end, hi + 70);
-      if (e > s) raw.push({ s, e });
+      if (runLo !== null) spans.push([runLo, runHi]);
+      for (const [lo, hi] of spans) {
+        // Trim each edge inward, never outward. The guard keeps a very short swear from collapsing.
+        const inset = hi - lo > 120 ? 30 : 0;
+        const s = Math.max(start, lo + inset);
+        const e = Math.min(end, hi - inset);
+        if (e > s) raw.push({ s, e });
+      }
     }
     raw.sort((a, b) => a.s - b.s);
     const merged = [];
