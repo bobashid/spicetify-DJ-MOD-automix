@@ -17,7 +17,7 @@
   The Spotify desktop app has a beat-matching transition engine hidden inside it.<br>
   <b>DJ Mix</b> switches it on for every song you play: the next track slides in on the beat,<br>
   its tempo locks to the one that's playing, and the two blend like a real DJ mix. No dead air. No hard cuts.<br>
-  <sub>On Spotify Free, where that engine won't play, DJ Mix uses a <b>Smooth fade</b> timed by the same engine's mix points.</sub>
+  <sub>The engine plays on Spotify Free too, so the standalone AI DJ blends there. DJ Mix's older path still uses a <b>Smooth fade</b> instead.</sub>
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 </p>
 
 > [!TIP]
-> **New in v0.5.0:** DJ Mix now works on **Spotify Free**. It switches to a **Smooth fade** at Spotify's mix point when beat-matching isn't available. Queued songs and pairs with no transition fade instead of cutting, and your volume is always put back. [Release notes →](https://github.com/ranveerthapar025-bit/spicetify-DJ-MOD-automix/releases/tag/v0.5.0)
+> **New: works on Spotify Free without Premium.** The automix engine isn't gated behind Premium in this build, so the standalone AI DJ beats the same tracks on a free account that it does on a paid one. For the few pairs Spotify has no transition for, it turns on your own crossfade and jumps in tight instead of hard-cutting. See [AI DJ on Free accounts](#ai-dj-on-free-accounts).
 
 ## Crossfade vs DJ Mix
 
@@ -68,8 +68,8 @@ New in v0.6.0: DJ Mix gets its own page in Spotify's sidebar.
 - 💿 **Windows installer**: a proper setup wizard that checks for Spotify, installs Spicetify if you need it, and gives you a one-click **Repair** for after Spotify updates.
 - 🎚️ **Beat-matched overlaps** — every transition comes from Spotify's own automix engine, the one built for its playlist Mix feature.
 - 🥁 **Tempo sync** — the incoming song is nudged by a percent or two so the beats stay locked through the blend.
-- 🆓 **Works on Spotify Free** — Spotify only plays its beat-match engine on Premium. On Free, DJ Mix detects that and switches to a **Smooth fade** timed by the same engine's mix points.
-- 🛟 **No more hard cuts** — songs beat-match can't mix (queued songs, pairs Spotify has no transition for) get a smooth fade instead of an abrupt change.
+- 🆓 **Works on Spotify Free** — the automix engine plays without Premium in this build, so the standalone AI DJ blends on a free account just like a paid one. The older DJ Mix path still switches to a **Smooth fade** on Free.
+- 🛟 **No more hard cuts** — pairs Spotify has no transition for get your crossfade turned on and a tight jump-in instead of an abrupt change.
 - 🔗 **Seamless chaining** — once the first mix fires, DJ Mix keeps mixing song after song without restarting playback, so there's no stutter between mixes.
 - ⏭️ **Your controls still work** — seek, skip and back all work mid-mix and drop you back into your playlist at the right spot.
 - 🪟 **Works when minimised** — timing runs on a background Worker clock, so mixes land on time even with Spotify in the tray.
@@ -245,7 +245,7 @@ Settings are saved and survive restarts.
 | repeat-one is on | stays out of the way |
 | it's a podcast or audiobook episode | stays out of the way |
 | Spotify has no transition for that pair of songs | smooth-fades over the last few seconds |
-| you're on Spotify Free | smooth-fades at Spotify's mix point every time |
+| you're on Spotify Free | DJ Mix smooth-fades at Spotify's mix point; the standalone AI DJ still blends |
 | Spotify can only crossfade the pair and **Only mix when Spotify can beat-match** is on | changes song normally |
 | the tempo change is bigger than your **Largest tempo change allowed** | changes song normally |
 | you pressed **Skip this mix** | lets that one song end normally, then carries on mixing |
@@ -257,7 +257,7 @@ When a song isn't going to be mixed, the panel tells you why.
 
 ### Spotify Free accounts
 
-Spotify's beat-match engine only plays on Premium. On Free, the player silently ignores it, which is why older versions logged *mixing into…* and then nothing happened. DJ Mix 0.5 handles it two ways:
+In this Spotify build the beat-match engine plays on Free accounts too — the standalone AI DJ proves it, so it blends on Free just as it does on Premium. The older DJ Mix path was built around the assumption that it doesn't, and still switches to Smooth fade here:
 
 1. It reads your account type at startup and goes straight to **Smooth fade** on Free.
 2. If the account type can't be read, it checks that the player actually entered mix mode after each beat-match. If not, it rescues that same transition with a fade and uses Smooth fade from then on.
@@ -285,15 +285,21 @@ The rule that matters: **it never changes your volume.** There is no volume call
 | :-- | :-- | :-- |
 | the literal next playlist track | nothing extra — the engine mixes it at the mix point | a true beat-matched overlap |
 | a different pick | queues it, then fires the engine's transition at the chosen mix point | a real beat-timed blend, 16 bars (~30s) in Auto when the pair allows it |
-| a track Spotify can't beat-match | queues it, then fires the engine's crossfade | a short smooth fade, not a hard cut |
+| a track Spotify can't beat-match | queues it, turns your crossfade on and jumps in at the entry point | a soft handover, not a hard cut |
 
-The panel labels each pick `beat-matched` or `smooth` instead of promising a blend it can't deliver.
+The panel labels each pick `mix` or `fade` instead of promising a blend it can't deliver.
+
+### AI DJ on Free accounts
+
+**No Premium needed.** The automix engine is not gated behind Premium in this build — the same transition path fires on a Free account, so the picks blend there too. Both fallbacks below are engine-side, so **neither touches your volume**.
+
+For the pairs Spotify has no transition for *at all* (some tracks have no beat grid), `djai.js` falls back to a **tight handover**: it queues the pick, then — only if **crossfade assist** is on and your crossfade was off — turns Spotify's own crossfade on for 6 s, skips straight into the pick and seeks past its quiet intro. Your crossfade setting is remembered in `localStorage` and put back exactly as it was when you turn AI DJ off. Untick **crossfade assist** in the panel to leave Spotify's crossfade alone; the handover then jumps in on a hard cut on the phrase. Turn off **tight handover** to let the song run to its end before the pick starts instead.
 
 **`returnToContext` is off by default.** Staying in automix mode after a blend and chaining the next transition from there sounds seamless; handing control back to the normal player on every mix stuttered, and skipping by the preview's internal uid dropped playback back to the old track from position 0. Off is the default, so the blend lands and keeps chaining. Turn it on only if you want control handed back after each mix and can live with seek/skip jumping.
 
 **Marketplace note:** only extensions installed *through* the Marketplace appear in its Extensions list. A hand-installed `djai.js` runs fine but won't show up as installed there — manage it with `spicetify config extensions`.
 
-`node tools/test-ai-standalone.mjs` runs the headless suite (22 checks) against the same fake player as `tools/preview.html`.
+`node tools/test-ai-standalone.mjs` runs the headless suite (30 checks) against the same fake player as `tools/preview.html`.
 
 ## AI DJ (companion extension, superseded)
 
@@ -307,7 +313,7 @@ The older `djmix-ai.js` does the same *picking* job but only as a companion to `
   <img src="assets/how-it-works.svg" alt="How DJ Mix works: 1 ask Spotify for the mix, 2 patch the preview signal, 3 fire right on time, 4 chain the whole queue" width="100%">
 </p>
 
-Spotify ships a native transition engine for its playlist **Mix** feature, but doesn't offer that feature on every account. The Mix editor can *preview* a transition between any two tracks, and that preview is played by the real audio engine. On Premium, DJ Mix drives that preview path during normal listening. On Free, where the player ignores it, the same recipe times a smooth fade instead.
+Spotify ships a native transition engine for its playlist **Mix** feature, but doesn't offer that feature on every account. The Mix editor can *preview* a transition between any two tracks, and that preview is played by the real audio engine. `djai.js` drives that preview path during normal listening and it fires on Free as well as Premium. The older DJ Mix extension still guards against Free by timing a smooth fade from the same recipe instead.
 
 <details>
 <summary><b>The details</b></summary>
@@ -375,7 +381,7 @@ If the console says *This Spotify build has no beat-match engine; using Smooth f
 
 <br>
 
-That was the v0.4 behaviour on Free accounts: Spotify ignores its beat-match engine there. Update to v0.5. It detects this and uses Smooth fade. If you've since upgraded to Premium, set **Mix engine** to **Auto** again to retry beat-matching.
+That was the v0.4 behaviour on Free: the older DJ Mix path assumed the engine was Premium-only. It isn't — in this build the engine plays on Free too. The standalone `djai.js` blends on Free with no workaround needed. If you're still on the DJ Mix extension there, update to v0.5 at least; it detects Free and switches to Smooth fade instead of firing a blend that does nothing.
 
 </details>
 

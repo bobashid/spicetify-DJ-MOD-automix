@@ -53,6 +53,8 @@ var djai = (function boot() {
     mixBars: 0, // target blend length in bars (0 = Auto: longest blend Spotify still rates highly)
     maxTempo: 0, // 0 = any tempo change; else reject pairs over this %
     returnToContext: false, // leave Spotify in automix mode after a blend (hand-back is unreliable)
+    xfadeAssist: true, // when there is no blend, turn on Spotify's own crossfade for a soft handover
+    tightHandover: true, // when there is no blend, jump in at the entry point instead of waiting out the song
   };
   const loadJSON = (k, f) => {
     try {
@@ -82,6 +84,60 @@ var djai = (function boot() {
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const isTrack = (u) => typeof u === "string" && u.startsWith("spotify:track:");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ------------------------------------------------- account type + crossfade
+  // Blending is Spotify's own automix engine and it is not Premium-gated in this build, but
+  // Spotify's crossfade is what makes a handover soft when no transition exists. Both are
+  // engine-side, so neither touches the volume.
+
+  let productType = "";
+  async function refreshProduct() {
+    try {
+      const v = await P?.ProductStateAPI?.getValues?.();
+      productType = String(v?.product || "");
+    } catch {}
+  }
+
+  const playbackSettings = P?.SettingsAPI?.playback;
+  const XFADE_KEY = "djai:xfade";
+  async function xfadeGet() {
+    try {
+      return {
+        on: !!(await playbackSettings.audioCrossfade.getValue()),
+        ms: Number(await playbackSettings.audioCrossfadeMs.getValue()) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+  async function xfadeSet(on, ms) {
+    try {
+      await playbackSettings.audioCrossfade.setValue(!!on);
+      if (ms) await playbackSettings.audioCrossfadeMs.setValue(ms);
+    } catch (e) {
+      log("crossfade set failed", e);
+    }
+  }
+  /** Turn Spotify's crossfade on for the assist, remembering what it was. */
+  async function assistOn() {
+    if (!settings.xfadeAssist || !playbackSettings || S.LocalStorage.get(XFADE_KEY)) return;
+    try {
+      const prev = await xfadeGet();
+      if (!prev) return;
+      S.LocalStorage.set(XFADE_KEY, JSON.stringify(prev));
+      if (!prev.on) await xfadeSet(true, 6000);
+    } catch {}
+  }
+  /** Put the crossfade back the way it was before the assist. */
+  async function assistOff() {
+    const raw = S.LocalStorage.get(XFADE_KEY);
+    if (!raw) return;
+    S.LocalStorage.remove(XFADE_KEY);
+    try {
+      const p = JSON.parse(raw);
+      if (p && !p.on) await xfadeSet(false, p.ms);
+    } catch {}
+  }
   const state = () => {
     try {
       return A.getState();
@@ -817,6 +873,34 @@ Rules:
     }, 500);
   }
 
+  /**
+   * No blend for the pair: queue the pick, then jump straight into it and skip its intro. With
+   * Spotify's crossfade on this is a soft handover; without it, a tight cut on the phrase.
+   */
+  async function handOver(pick) {
+    const res = await queueTrack(pick.uri);
+    if (!res) {
+      lastError = "could not reach the queue API";
+      note("AI DJ: Spotify refused the queue call — update Spicetify and retry.");
+      render();
+      return false;
+    }
+    chosen = pick;
+    if (settings.tightHandover) {
+      try {
+        await A.skipToNext();
+        const t0 = Date.now();
+        while (Date.now() - t0 < 2500 && state()?.item?.uri !== pick.uri) await sleep(120);
+        if (state()?.item?.uri === pick.uri && pick.entryMs > 0) await A.seekTo(pick.entryMs);
+      } catch (e) {
+        log("tight handover failed", e);
+      }
+    }
+    note(`🎧 ${pick.name}`);
+    render();
+    return true;
+  }
+
   /** Queue the pick, then fire Spotify's native blend into it. */
   async function blend(pick) {
     const st = state();
@@ -824,8 +908,8 @@ Rules:
     if (!pick || !current || firedFor === current.uri) return false;
     if (!canBlend) {
       lastError = "this Spotify build has no beat-match engine";
-      note("AI DJ: no beat-match engine in this Spotify build — queueing instead.");
-      return choose(pickIndex(pick), true);
+      note("AI DJ: no beat-match engine in this Spotify build — handing over tightly.");
+      return handOver(pick);
     }
     let ranked = null;
     if (canRank) ranked = await getRanked(current.uri, pick.uri);
@@ -835,8 +919,8 @@ Rules:
     const ov = tr?.overlap;
     if (!ov || !(ov.startAMs > 0)) {
       lastError = "Spotify has no blend for this pair";
-      note(`AI DJ: no blend from ${current.name} — the track still plays next.`);
-      return choose(pickIndex(pick), true);
+      note(`AI DJ: no blend from ${current.name} — handing over tightly.`);
+      return handOver(pick);
     }
 
     firedFor = current.uri;
@@ -857,8 +941,6 @@ Rules:
     render();
     return true;
   }
-
-  const pickIndex = (pick) => picks.indexOf(pick);
 
   /** Queue a pick. `silent` skips the "will blend" toast used by the auto path. */
   async function choose(index, silent) {
@@ -968,6 +1050,8 @@ Rules:
   #djai-modal button{background:#232326;border:1px solid #2a2a2e;border-radius:8px;color:#f3f3f4;
     padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer}
   #djai-modal button.primary{background:#1ed760;border-color:#1ed760;color:#06140a}
+  #djai-modal .chk{display:flex;gap:7px;align-items:center;color:#a9a9b0;font-size:11px;cursor:pointer}
+  #djai-modal .chk input{flex:none;margin:0}
   #djai-modal .foot{color:#8b8b93;font-size:11px;margin-top:10px}
   `;
 
@@ -1006,6 +1090,7 @@ Rules:
     return `
       <h2>AI DJ</h2>
       <div class="sub">${status}${canBlend ? "" : " · this Spotify build has no beat-match engine"}</div>
+      ${productType === "free" ? `<div class="foot" style="margin:-9px 0 8px">Free account — blending still works, it runs in Spotify's own mixer.</div>` : ""}
       ${list}
       <div class="bar">
         <input id="djai-key" type="password" placeholder="API key (blank = local planner)"
@@ -1033,6 +1118,10 @@ Rules:
         </select>
         <button id="djai-refresh">Refresh</button>
         <button id="djai-mix" class="primary">Blend now</button>
+      </div>
+      <div class="bar">
+        <label class="chk"><input id="djai-xfade" type="checkbox"${settings.xfadeAssist ? " checked" : ""}>
+          crossfade assist for pairs Spotify can't mix</label>
       </div>
       <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s).${
         canBlend ? "" : " Blending needs Spotify's beat-match engine."
@@ -1070,6 +1159,12 @@ Rules:
       firedFor = "";
       refresh(true);
       toast(`Blend: ${settings.mixBars ? settings.mixBars + " bars" : "auto"}`);
+    });
+    host.querySelector("#djai-xfade")?.addEventListener("change", (e) => {
+      settings.xfadeAssist = !!e.target.checked;
+      saveSettings();
+      if (settings.enabled) (settings.xfadeAssist ? assistOn() : assistOff());
+      refresh(true);
     });
     host.querySelector("#djai-save")?.addEventListener("click", () => {
       settings.apiKey = key.value.trim();
@@ -1133,6 +1228,7 @@ Rules:
     saveSettings();
     if (on) {
       button.active = true;
+      assistOn();
       refresh(false).catch(() => {});
       toast("AI DJ on — it picks the next three tracks");
     } else {
@@ -1141,6 +1237,7 @@ Rules:
       picksFor = "";
       deadline = 0;
       chosen = null;
+      assistOff();
       note("AI DJ off");
     }
     render();
@@ -1197,8 +1294,14 @@ Rules:
     _recipe: getRecipe,
     _ranked: getRanked,
     _pickRecipe: pickRecipeFromRanked,
+    _handOver: handOver,
+    _product: () => productType,
+    _xfade: xfadeGet,
+    _assist: { on: assistOn, off: assistOff },
   };
 
+  refreshProduct();
+  if (settings.enabled) assistOn();
   log(`ready · v${VERSION} · engine: ${canBlend ? "beat-match available" : "none (queue picks only)"}`);
   return window.DJAi;
 })();

@@ -76,7 +76,7 @@ const SONGS = [
   images: [{ url: `https://picsum.photos/seed/djai${i}/300/300`, label: "large" }],
 }));
 
-function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false } = {}) {
+function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false, product = "premium" } = {}) {
   const ctx = {
     console,
     setTimeout,
@@ -133,6 +133,9 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     speed: 1,
   });
 
+  const xfade = { on: false, ms: 12000, sets: [] };
+  const setting = (read, write) => ({ getValue: async () => read(), setValue: async (v) => write(v) });
+
   ctx.Spicetify = {
     LocalStorage: {
       get: (k) => (k in store ? store[k] : null),
@@ -163,7 +166,25 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     },
     Platform: {
       History: { push() {} },
-      ProductStateAPI: { getValues: async () => ({ type: "premium" }) },
+      ProductStateAPI: { getValues: async () => ({ type: product, product }) },
+      SettingsAPI: {
+        playback: {
+          audioCrossfade: setting(
+            () => xfade.on,
+            (v) => {
+              xfade.on = !!v;
+              xfade.sets.push(["on", !!v]);
+            },
+          ),
+          audioCrossfadeMs: setting(
+            () => xfade.ms,
+            (v) => {
+              xfade.ms = Number(v) || 0;
+              xfade.sets.push(["ms", Number(v) || 0]);
+            },
+          ),
+        },
+      },
       PlayerAPI: {
         getState: state,
         getQueue: async () => ({ queued: [...play.userQueue], nextUp: nextUp() }),
@@ -279,7 +300,7 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
   // Standalone: only djai.js. No djmix.js, no window.DJMix.
   vm.runInContext(read("djai.js"), ctx, { filename: "djai.js" });
 
-  return { ctx, play, notes, store, fetchCalls, DJAi: ctx.DJAi };
+  return { ctx, play, notes, store, fetchCalls, DJAi: ctx.DJAi, xfade };
 }
 
 // ---------------------------------------------------------------- test runner
@@ -573,8 +594,10 @@ await test("degrades to queueing when the build has no beat-match engine", async
   const ok = await env.DJAi.mixNow();
   assert.equal(ok, true, "mixNow should not fail without an engine");
   assert.equal(env.play.transitions.length, 0, "fired a native blend with no engine");
+  assert.equal(env.play.idx, 1, "a handover should jump straight into the pick");
 
   // Choosing a pick that is not already next still queues it.
+  await env.DJAi.refresh(true);
   const idx = env.DJAi.picks.findIndex((p) => !p.next);
   assert.ok(idx >= 0, "expected a pick that must be queued");
   assert.equal(await env.DJAi.choose(idx), true);
@@ -670,6 +693,49 @@ await test("mix-first ranking demotes a pair Spotify cannot blend", () => {
   env.DJAi.set("autoMix", false);
   assert.equal(env.DJAi.score(canMix) - env.DJAi.score(noMix), 45, "without auto-mix, only the mix bonus applies");
   env.DJAi.set("autoMix", true);
+});
+
+await test("a free account still blends — automix is not premium-gated here", async () => {
+  const env = makeEnv({ product: "free" });
+  await wait(20);
+  assert.equal(env.DJAi._product(), "free");
+  const picks = await env.DJAi.refresh(true);
+  assert.ok(picks.every((p) => p.willBlend), "free accounts must still be promised blends");
+});
+
+await test("no blend: the handover queues, jumps in and skips the intro", async () => {
+  const env = makeEnv();
+  const pick = { uri: SONGS[1].uri, name: SONGS[1].name, entryMs: 4200, overlapStartMs: null };
+  assert.equal(await env.DJAi._handOver(pick), true);
+  assert.equal(env.play.idx, 1, "should have moved to the pick");
+  assert.equal(env.play.pos, 4200, "should skip the pick's intro");
+  assert.equal(env.play.transitions.length, 0, "a handover is not a native blend");
+  assert.equal(env.notes.at(-1), `🎧 ${SONGS[1].name}`);
+});
+
+await test("crossfade assist turns Spotify's crossfade on and restores it", async () => {
+  const env = makeEnv();
+  env.DJAi.set("enabled", true);
+  await wait(60);
+  assert.equal(env.xfade.on, true, "assist should enable crossfade");
+  assert.equal(env.xfade.ms, 6000, "assist should use a short crossfade");
+
+  env.DJAi.set("enabled", false);
+  await wait(60);
+  assert.equal(env.xfade.on, false, "crossfade should be restored to off");
+  assert.equal(env.xfade.ms, 12000, "crossfade length should be restored");
+  assert.equal(env.store["djai:xfade"], undefined, "saved state should be cleared");
+});
+
+await test("assist leaves an already-on crossfade on when disabled", async () => {
+  const env = makeEnv();
+  env.xfade.on = true;
+  env.DJAi.set("enabled", true);
+  await wait(60);
+  assert.equal(env.xfade.on, true);
+  env.DJAi.set("enabled", false);
+  await wait(60);
+  assert.equal(env.xfade.on, true, "a crossfade the user already had must survive");
 });
 
 // ---------------------------------------------------------------------- report
