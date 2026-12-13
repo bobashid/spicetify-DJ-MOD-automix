@@ -285,6 +285,14 @@ By default `djai.js` looks wider than the queue: it asks Spotify's recommender f
 
 To stop the planner circling back on the same handful of songs, every track that reaches the decks is remembered in `localStorage` (`djai:recent`, the last 24) and the most recent 12 are held out of the candidate pool for a while. So the AI keeps moving forward through your music instead of re-picking what it just played, even across a long session or a page reload.
 
+### Clean mode (censor swears)
+
+Tick **mute swears using synced lyrics** and `djai.js` becomes a censor. It reads Spotify's own **time-synced lyrics** for whatever is playing, works out when each swear is actually sung (each line's duration is spread across its words by length, so the mute lands on the word, not the whole line), and **ducks the volume for just those milliseconds** — a hard mute on the swear, then straight back up. Look-alike words ("class", "pass", "bass", "cocktail") are left alone. No AI, no API key: it's just the lyrics Spotify already shows plus the playhead.
+
+When a song has **no synced lyrics** (so the words can't be timed), it falls back to the **clean release**: the AI's next pick is looked up on Spotify and, if a non-explicit version of the same song exists, that is queued instead. Some songs simply have no clean release — only the explicit one is in the catalogue — and those play as-is or get muted, whichever applies. Honest about it either way.
+
+This is the **only** part of `djai.js` that touches your volume. It is **off by default**, it never runs while the feature is off, and it always puts the slider back exactly where it found it — across pauses, track changes and seeking, and even if the app closes mid-mute (the level is written to `localStorage` first and restored on the next start, so a crash can't leave you silent).
+
 **Blend vs. queue, honestly.** Spotify's automix engine only transitions *context* tracks — the ones in the playlist or album you pressed play on. So:
 
 | Next track is… | What `djai.js` does | What you hear |
@@ -305,7 +313,7 @@ For the pairs Spotify has no transition for *at all* (some tracks have no beat g
 
 **Marketplace note:** only extensions installed *through* the Marketplace appear in its Extensions list. A hand-installed `djai.js` runs fine but won't show up as installed there — manage it with `spicetify config extensions`.
 
-`node tools/test-ai-standalone.mjs` runs the headless suite (36 checks) against the same fake player as `tools/preview.html`.
+`node tools/test-ai-standalone.mjs` runs the headless suite (40 checks) against the same fake player as `tools/preview.html`.
 
 ## AI DJ (companion extension, superseded)
 

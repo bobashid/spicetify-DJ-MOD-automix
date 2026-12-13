@@ -76,7 +76,7 @@ const SONGS = [
   images: [{ url: `https://picsum.photos/seed/djai${i}/300/300`, label: "large" }],
 }));
 
-function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false, product = "premium", wide = null } = {}) {
+function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRanked = false, product = "premium", wide = null, lyricsFor = null, graphql = null } = {}) {
   const ctx = {
     console,
     setTimeout,
@@ -116,7 +116,9 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     transitions: [], // native blends that fired
     seeks: [], // seekTo calls (mix-now jump, handover intro skip)
     playCalls: [], // A.play() calls carrying a skipTo (the hand-back)
-    volumeCalls: 0, // the whole point: must stay 0
+    volumeCalls: 0, // the whole point: must stay 0 unless clean mode is on
+    volumes: [], // every setVolume() value, in order
+    volume: 0.8, // the current player volume
   };
   const order = () => play.order || SONGS;
   const notes = [];
@@ -153,18 +155,55 @@ function makeEnv({ store = {}, fetchImpl, noEngine = false, pos = 150000, withRa
     PopupModal: { display() {}, hide() {} },
     showNotification: (t) => notes.push(String(t)),
     Mousetrap: { bind() {} },
-    CosmosAsync: { get: async () => ({}), post: async () => ({}) },
+    CosmosAsync: {
+      get: async (url) => {
+        const m = lyricsFor && /color-lyrics\/v2\/track\/([^?]+)/.exec(String(url));
+        if (m) {
+          const lines = lyricsFor(m[1]);
+          return lines ? { lyrics: { syncType: "LINE_SYNCED", lines } } : {};
+        }
+        return {};
+      },
+      post: async () => ({}),
+    },
     Player: {
       getVolume: () => {
         play.volumeCalls += 1;
-        return 0.8;
+        return play.volume;
       },
-      setVolume: () => {
+      setVolume: (v) => {
         play.volumeCalls += 1;
+        play.volume = v;
+        play.volumes.push(v);
       },
       addEventListener() {},
       removeEventListener() {},
     },
+    ...(graphql
+      ? {
+          GraphQL: {
+            Definitions: {
+              getTrack: { name: "getTrack", operation: "query" },
+              searchModalResults: { name: "searchModalResults", operation: "query" },
+            },
+            Request: async (def, vars) => {
+              const op = def?.name || def?.operationName;
+              if (op === "getTrack") {
+                const label = (graphql.ratings || {})[vars.uri] || "NONE";
+                const nm = (graphql.names || {})[vars.uri] || "";
+                return { data: { trackUnion: { name: nm, uri: vars.uri, contentRating: { label } } } };
+              }
+              if (op === "searchModalResults") {
+                const itemsV2 = (graphql.search || []).map((t) => ({
+                  item: { __typename: "TrackResponseWrapper", data: t },
+                }));
+                return { data: { searchV2: { topResultsV2: { itemsV2 } } } };
+              }
+              return {};
+            },
+          },
+        }
+      : {}),
     Platform: {
       History: { push() {} },
       ProductStateAPI: { getValues: async () => ({ type: product, product }) },
@@ -832,6 +871,63 @@ await test("no loop: a freshly played track drops out of the next refresh", asyn
   const again = await env.DJAi.refresh(true);
   assert.ok(!again.some((p) => p.uri === repeat.uri), "the same song was suggested twice in a row");
   assert.ok(env.DJAi._recent.includes(repeat.uri), "history should contain the played track");
+});
+
+await test("the swear matcher ignores look-alike words", () => {
+  const env = makeEnv();
+  assert.equal(env.DJAi._muteWindows([{ t: 0, e: 1000, w: "first class, pass the bass" }]).length, 0);
+  assert.ok(env.DJAi._muteWindows([{ t: 0, e: 1000, w: "what the fuck" }]).length >= 1);
+  assert.ok(env.DJAi._muteWindows([{ t: 0, e: 1000, w: "all my bitches" }]).length >= 1);
+});
+
+await test("clean mode mutes the swear line and always restores the volume", async () => {
+  const cur = SONGS[0];
+  const curId = cur.uri.split(":").pop();
+  const env = makeEnv({
+    lyricsFor: (id) => (id === curId ? [{ startTimeMs: "1000", endTimeMs: "3000", words: "all my bitches" }] : []),
+  });
+  env.DJAi.set("cleanMode", true);
+  const wins = env.DJAi._muteWindows([{ t: 1000, e: 3000, w: "all my bitches" }]);
+  assert.equal(wins.length, 1, "the swear line should produce one mute window");
+  const mid = Math.round((wins[0].s + wins[0].e) / 2);
+
+  await env.DJAi._censor.tick(); // load the windows for the current track
+  assert.ok(env.DJAi._censor.windows().length >= 1, "windows should load for the current track");
+
+  env.play.pos = mid;
+  await env.DJAi._censor.tick();
+  assert.ok(env.DJAi._censor.muted(), "should be muted during the swear");
+  assert.equal(env.play.volume, 0, "volume should be ducked to 0");
+
+  env.play.pos = wins[0].e + 500;
+  await env.DJAi._censor.tick();
+  assert.equal(env.DJAi._censor.muted(), false, "should unmute after the word");
+  assert.equal(env.play.volume, 0.8, "volume should be restored to the saved level");
+});
+
+await test("clean mode off leaves the volume untouched", async () => {
+  const env = makeEnv({ lyricsFor: () => [{ startTimeMs: "0", endTimeMs: "4000", words: "fuck shit" }] });
+  env.play.pos = 1000;
+  await env.DJAi._censor.tick();
+  assert.equal(env.play.volumeCalls, 0, "no volume calls when clean mode is off");
+});
+
+await test("clean mode swaps an explicit pick with no lyrics to a clean release", async () => {
+  const graphql = { ratings: {}, names: {}, search: [] };
+  const env = makeEnv({ graphql, lyricsFor: () => [] }); // no synced lyrics anywhere
+  const first = await env.DJAi.refresh(true);
+  const pick = first[0];
+  const cleanUri = "spotify:track:clean000000000000000000";
+  graphql.names[pick.uri] = pick.name;
+  graphql.ratings[pick.uri] = "EXPLICIT";
+  graphql.ratings[cleanUri] = "NONE";
+  graphql.search = [
+    { uri: cleanUri, name: pick.name, artists: { items: [{ profile: { name: pick.artist.split(",")[0] } }] } },
+  ];
+  env.DJAi.set("cleanMode", true);
+  const second = await env.DJAi.refresh(true);
+  assert.equal(second[0].uri, cleanUri, "explicit pick with no lyrics should swap to the clean release");
+  assert.equal(second[0].cleanSwap, true);
 });
 
 // ---------------------------------------------------------------------- report

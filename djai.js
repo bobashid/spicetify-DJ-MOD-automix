@@ -56,6 +56,7 @@ var djai = (function boot() {
     xfadeAssist: true, // when there is no blend, turn on Spotify's own crossfade for a soft handover
     tightHandover: true, // when there is no blend, jump in at the entry point instead of waiting out the song
     wideDiscovery: true, // beyond the queue, draw from Spotify's recommender and liked songs
+    cleanMode: false, // mute swears using synced lyrics; fall back to a clean release when untimed
   };
   const loadJSON = (k, f) => {
     try {
@@ -195,6 +196,227 @@ var djai = (function boot() {
     try {
       S.LocalStorage.set(RECENT_KEY, JSON.stringify(recent));
     } catch {}
+  }
+
+  // ------------------------------------------------------------------- clean mode
+  // Censor swears by ducking the volume during the exact words, timed from Spotify's own
+  // synced lyrics. When a track has no synced lyrics, the AI's top pick falls back to a clean
+  // (non-explicit) release. This is the ONLY code path that touches the volume: it is opt-in,
+  // it never runs while the feature is off, and it always puts the slider back where it found it.
+
+  const LYRICS_URL = "https://spclient.wg.spotify.com/color-lyrics/v2/track/";
+  // Common swears and slurs, tolerant of stretched spellings and suffixes (fuckin', bitches, sh1t).
+  // Anchored on word boundaries so "class", "pass", "bass" and "cocktail" don't trip it.
+  const SWEAR_RE =
+    /\b(f+u+c+k(?:s|ed|ing|er|ers|in'?|y)?|sh[i1]+t+(?:s|ty|tin'?)?|b[i1]+tch(?:es|ing|in'?|y)?|a+s+s(?:hole|es|ed)?|d[i1]+ck(?:s|head)?|c+o+c+k(?:s)?|p+u+s+s+y|s+l+u+t(?:s|ty)?|wh[o0]+re(?:s)?|c+u+n+t(?:s)?|n[i1]+gg(?:a|er|ers|as|az)?|moth?erf+u+c+k(?:er|ers|in'?)?|d[a@]+mn(?:ed|it)?)\b/i;
+
+  const lyricsCache = new Map(); // uri -> Promise<lines|null>
+  const cleanCache = new Map(); // uri -> Promise<{uri,name}|null>
+  const trackId = (uri) => (isTrack(uri) ? uri.split(":").pop() : null);
+
+  function fetchLyrics(uri) {
+    const id = trackId(uri);
+    if (!id || typeof S?.CosmosAsync?.get !== "function") return Promise.resolve(null);
+    if (lyricsCache.has(uri)) return lyricsCache.get(uri);
+    const p = Promise.race([
+      Promise.resolve()
+        .then(() => S.CosmosAsync.get(`${LYRICS_URL}${id}?format=json&vocalRemoval=false&market=from_token`))
+        .then((r) => {
+          const lyr = r?.lyrics;
+          if (!lyr || !Array.isArray(lyr.lines)) return null;
+          if (lyr.syncType && lyr.syncType !== "LINE_SYNCED") return null; // no timings → can't mute
+          return lyr.lines
+            .map((l) => ({ t: Number(l.startTimeMs) || 0, e: Number(l.endTimeMs) || 0, w: String(l.words || "") }))
+            .filter((l) => l.w && !/^[♪\s]*$/.test(l.w));
+        })
+        .catch(() => null),
+      sleep(4000).then(() => null),
+    ]);
+    lyricsCache.set(uri, p);
+    if (lyricsCache.size > 40) lyricsCache.delete(lyricsCache.keys().next().value);
+    return p;
+  }
+
+  // Word-level mute windows from line-synced lyrics: spread each line's duration across its words
+  // by length, so we mute the swear itself rather than the whole line.
+  function muteWindows(lines) {
+    const raw = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!SWEAR_RE.test(line.w)) continue;
+      const start = line.t;
+      const end = line.e > start ? line.e : lines[i + 1]?.t || start + 2500;
+      if (!(end > start)) continue;
+      const words = line.w.split(/\s+/).filter(Boolean);
+      const total = words.reduce((n, w) => n + w.length, 0) || words.length || 1;
+      const dur = end - start;
+      let cursor = start;
+      let marked = false;
+      let lo = start;
+      let hi = start;
+      for (const w of words) {
+        const share = (w.length / total) * dur;
+        if (SWEAR_RE.test(w)) {
+          if (!marked) lo = cursor;
+          hi = cursor + share;
+          marked = true;
+        }
+        cursor += share;
+      }
+      if (marked) raw.push({ s: Math.max(0, lo - 120), e: hi + 160 });
+    }
+    raw.sort((a, b) => a.s - b.s);
+    const merged = [];
+    for (const w of raw) {
+      const last = merged[merged.length - 1];
+      if (last && w.s <= last.e) last.e = Math.max(last.e, w.e);
+      else merged.push({ ...w });
+    }
+    return merged;
+  }
+
+  const VOL_GUARD = "djai:ducked"; // survives a crash so we never come back to a muted player
+  const cens = { uri: "", windows: [], muted: false, saved: 0.8 };
+  const userVolume = () => {
+    try {
+      const v = S?.Player?.getVolume?.();
+      return typeof v === "number" ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  const setVolume = (v) => {
+    try {
+      S?.Player?.setVolume?.(v);
+    } catch {}
+  };
+  function duck() {
+    if (cens.muted) return;
+    const v = userVolume();
+    cens.saved = v == null ? cens.saved : v;
+    try {
+      S.LocalStorage.set(VOL_GUARD, String(cens.saved));
+    } catch {}
+    setVolume(0);
+    cens.muted = true;
+  }
+  function restoreVolume() {
+    if (!cens.muted) return;
+    cens.muted = false;
+    setVolume(cens.saved);
+    try {
+      S.LocalStorage.remove(VOL_GUARD);
+    } catch {}
+  }
+  // If a previous session died mid-censor, put the volume back before doing anything else.
+  (() => {
+    try {
+      const g = S.LocalStorage.get(VOL_GUARD);
+      if (g != null) {
+        const v = Number(g);
+        if (Number.isFinite(v) && v > 0) setVolume(v);
+        S.LocalStorage.remove(VOL_GUARD);
+      }
+    } catch {}
+  })();
+
+  async function censorTick() {
+    try {
+      if (!settings.cleanMode) {
+        restoreVolume();
+        return;
+      }
+      const st = state();
+      const uri = st?.item?.uri;
+      if (!uri) {
+        restoreVolume();
+        return;
+      }
+      if (uri !== cens.uri) {
+        restoreVolume();
+        cens.uri = uri;
+        cens.windows = [];
+        const lines = await fetchLyrics(uri);
+        if (cens.uri === uri) cens.windows = lines ? muteWindows(lines) : [];
+      }
+      if (st.isPaused || !cens.windows.length) {
+        restoreVolume();
+        return;
+      }
+      const ms = posOf(st);
+      if (cens.windows.some((w) => ms >= w.s && ms <= w.e)) duck();
+      else restoreVolume();
+    } catch {
+      restoreVolume();
+    }
+  }
+
+  // A clean (non-explicit) release of the same song, or null. Used when lyrics can't be timed.
+  async function trackRating(uri) {
+    try {
+      const G = S?.GraphQL;
+      if (!G?.Request || !G.Definitions?.getTrack || !isTrack(uri)) return null;
+      const r = await G.Request(G.Definitions.getTrack, { uri });
+      const t = r?.data?.trackUnion || r?.data?.track;
+      if (!t) return null;
+      const label = t.contentRating?.label || (t.contentRatingV2?.labels || [])[0] || "";
+      return { explicit: /explicit/i.test(label), name: t.name };
+    } catch {
+      return null;
+    }
+  }
+
+  async function findCleanVersion(uri, name, artist) {
+    if (!isTrack(uri)) return null;
+    if (cleanCache.has(uri)) return cleanCache.get(uri);
+    const p = (async () => {
+      try {
+        const meta = await trackRating(uri);
+        if (!meta || meta.explicit !== true) return null; // already clean, or unknown → leave it
+        const G = S?.GraphQL;
+        if (!G?.Request || !G.Definitions?.searchModalResults) return null;
+        const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        const target = norm(name);
+        const priArt = norm((artist || "").split(",")[0]);
+        const q = [name, (artist || "").split(",")[0]].filter(Boolean).join(" ");
+        const res = await G.Request(G.Definitions.searchModalResults, {
+          searchTerm: q,
+          offset: 0,
+          limit: 20,
+          numberOfTopResults: 15,
+          includeAudiobooks: false,
+          includePreReleases: false,
+          includeArtistHasConcertsField: false,
+          includeLocalConcertsField: false,
+          includeAuthors: false,
+          includeEpisodeContentRatingsV2: false,
+        });
+        const items = res?.data?.searchV2?.topResultsV2?.itemsV2 || [];
+        const cands = items
+          .map((x) => x?.item)
+          .filter((it) => it?.__typename === "TrackResponseWrapper")
+          .map((it) => it.data)
+          .filter((d) => {
+            if (!d?.uri || d.uri === uri) return false;
+            const n = norm(d.name);
+            if (!(n === target || (target && n.includes(target)))) return false;
+            const arts = (d.artists?.items || []).map((a) => norm(a.profile?.name));
+            if (priArt && arts.length && !arts.some((a) => a.includes(priArt) || priArt.includes(a))) return false;
+            return true;
+          });
+        for (const d of cands.slice(0, 6)) {
+          const r = await trackRating(d.uri);
+          if (r && r.explicit === false) return { uri: d.uri, name: d.name || name };
+        }
+        return null;
+      } catch (e) {
+        log("clean lookup failed", String(e && e.message ? e.message : e));
+        return null;
+      }
+    })();
+    cleanCache.set(uri, p);
+    if (cleanCache.size > 60) cleanCache.delete(cleanCache.keys().next().value);
+    return p;
   }
 
   // ------------------------------------------------------- Spotify's own engine
@@ -934,6 +1156,26 @@ Rules:
           reason: c.reason ? c.reason : facts ? `${base} \u00b7 ${facts}` : base,
         };
       });
+      // Clean mode: if the top pick has no synced lyrics to mute, swap it for a clean release so
+      // the swear words are never played at all. Songs with lyrics are censored by ducking instead.
+      if (settings.cleanMode && picks[0]) {
+        try {
+          const top = picks[0];
+          const lines = await fetchLyrics(top.uri);
+          if (!lines || !lines.length) {
+            const clean = await findCleanVersion(top.uri, top.name, top.artist);
+            if (clean && clean.uri && clean.uri !== top.uri) {
+              top.cleanSwapFrom = top.uri;
+              top.uri = clean.uri;
+              if (clean.name) top.name = clean.name;
+              top.cleanSwap = true;
+              log("clean swap", top.name, "→", clean.uri);
+            }
+          }
+        } catch (e) {
+          log("clean swap failed", String(e && e.message ? e.message : e));
+        }
+      }
       model = usedModel || "local planner";
       deadline = Date.now() + clamp(settings.window, 5, 120) * 1000;
       log("picks", picks.map((p) => `${p.name} [${p.willBlend ? "blend" : "fade"}]`), "via", model);
@@ -1155,6 +1397,9 @@ Rules:
   }
   const timer = setInterval(tick, 1000);
   if (timer && timer.unref) timer.unref();
+  // Clean-mode censoring runs on its own fast tick so a short swear word can't slip through.
+  const censorTimer = setInterval(censorTick, 100);
+  if (censorTimer && censorTimer.unref) censorTimer.unref();
 
   // --------------------------------------------------------------------- UI
 
@@ -1259,7 +1504,11 @@ Rules:
         <label class="chk"><input id="djai-wide" type="checkbox"${settings.wideDiscovery ? " checked" : ""}>
           pull picks from Spotify, not just the queue</label>
       </div>
-      <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s).${
+      <div class="bar">
+        <label class="chk"><input id="djai-clean" type="checkbox"${settings.cleanMode ? " checked" : ""}>
+          mute swears using synced lyrics</label>
+      </div>
+      <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s). Clean mode mutes swears from synced lyrics, swapping to a clean release when a song has no timings — it briefly lowers the volume and always restores it.${
         canBlend ? "" : " Blending needs Spotify's beat-match engine."
       } Ctrl+Alt+A reopens this.</div>`;
   }
@@ -1308,6 +1557,14 @@ Rules:
       wideCache.at = 0; // drop the cache so the change takes effect immediately
       refresh(true);
       toast(settings.wideDiscovery ? "Discovering beyond the queue" : "Queue only");
+    });
+    host.querySelector("#djai-clean")?.addEventListener("change", (e) => {
+      settings.cleanMode = !!e.target.checked;
+      saveSettings();
+      if (!settings.cleanMode) restoreVolume();
+      lyricsCache.clear();
+      cleanCache.clear();
+      toast(settings.cleanMode ? "Clean mode on — muting swears" : "Clean mode off");
     });
     host.querySelector("#djai-save")?.addEventListener("click", () => {
       settings.apiKey = key.value.trim();
@@ -1380,6 +1637,7 @@ Rules:
       picksFor = "";
       deadline = 0;
       chosen = null;
+      restoreVolume(); // never leave the player muted when turning off
       assistOff();
       note("AI DJ off");
     }
@@ -1403,6 +1661,7 @@ Rules:
       settings[key] = value;
       saveSettings();
       if (key === "enabled") setEnabled(value);
+      if (key === "cleanMode" && !value) restoreVolume();
       return true;
     },
     get picks() {
@@ -1443,6 +1702,10 @@ Rules:
       return [...recent];
     },
     _product: () => productType,
+    _censor: { tick: censorTick, windows: () => [...cens.windows], muted: () => cens.muted },
+    _muteWindows: muteWindows,
+    _fetchLyrics: fetchLyrics,
+    _cleanVersion: findCleanVersion,
     _xfade: xfadeGet,
     _assist: { on: assistOn, off: assistOff },
   };
