@@ -975,6 +975,59 @@ await test("a clean word between two swears stays audible", () => {
   assert.ok(wins[1].s >= 199.999, `second window covered "and": ${wins[1].s}`);
 });
 
+await test("the queue is the source — discovery is skipped while the queue can fill the cards", async () => {
+  const wide = { recommended: [wideTrack("r1", "Comet Tail", "Sable"), wideTrack("r2", "Low Tide", "Marlowe")] };
+  const env = makeEnv({ wide });
+  let calls = 0;
+  env.ctx.Spicetify.Platform.PlaylistAPI.getRecommendedTracks = async () => {
+    calls += 1;
+    return wide.recommended;
+  };
+  // Default queue: seven tracks after the one playing — more than enough for three cards.
+  const picks = await env.DJAi.refresh(true);
+  assert.equal(calls, 0, "the recommender was consulted even though the queue was full");
+  assert.ok(picks.every((p) => p.fromQueue), "a pick did not come from the queue");
+  assert.ok(picks.every((p) => !p.wide), "a discovery track leaked into a full queue");
+});
+
+await test("insane mixes stretch Auto to the longest blend even when it scores lower", () => {
+  const env = makeEnv();
+  const row = (bars, score) => ({
+    overlap: { startAMs: 100000, startBMs: 4000, durationMs: bars * 1908, durationBars: bars, isBeatmatched: true },
+    computedScore: score,
+    rankedPresets: [{ preset: { id: 3, type: 3 }, computedScore: 1 }],
+  });
+  const rows = [row(4, 3.8), row(8, 2.0), row(16, 1.2)];
+  assert.equal(env.DJAi._pickRecipe(rows, 0).bars, 4, "normal Auto must reject a poor long blend");
+  env.DJAi.set("insane", true);
+  const insane = env.DJAi._pickRecipe(rows, 0);
+  assert.equal(insane.bars, 16, "insane should take the longest blend regardless of score");
+  assert.equal(insane.longestBars, 16);
+  assert.equal(env.DJAi._pickRecipe(rows, 8).bars, 8, "insane must not override a pinned blend length");
+});
+
+await test("the panel repaints immediately instead of waiting for the network", async () => {
+  const env = makeEnv();
+  const body = fakeEl();
+  env.ctx.document.getElementById = (id) => (id === "djai-body" ? body : null);
+  body.innerHTML = "<div>stale</div>";
+  const pending = env.DJAi.refresh(true); // do NOT await: the repaint must already have happened
+  assert.ok(body.innerHTML.includes("Reading the queue"), `panel still stale: ${body.innerHTML.slice(0, 80)}`);
+  await pending;
+  assert.ok(!body.innerHTML.includes("stale"), "the stale list survived the refresh");
+});
+
+await test("toggles keep their state and repaint after a refresh", async () => {
+  const env = makeEnv();
+  const body = fakeEl();
+  env.ctx.document.getElementById = (id) => (id === "djai-body" ? body : null);
+  env.DJAi.set("insane", true);
+  env.DJAi.set("wideDiscovery", false);
+  await env.DJAi.refresh(true);
+  assert.ok(/id="djai-insane"[^>]*checked/.test(body.innerHTML), "insane toggle did not stay on after refresh");
+  assert.ok(!/id="djai-wide"[^>]*checked/.test(body.innerHTML), "wide toggle did not stay off after refresh");
+});
+
 // ---------------------------------------------------------------------- report
 console.log(`\n${pass} passed, ${failures.length} failed`);
 if (failures.length) {

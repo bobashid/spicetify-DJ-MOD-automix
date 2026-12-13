@@ -3,7 +3,7 @@
 //              each pair would blend, picks the next track (with art and a reason), and fires
 //              Spotify's native transition into it. It never touches the volume, so it cannot
 //              leave your player quiet the way the crossfade engine can.
-// VERSION: 1.0.0
+// VERSION: 1.1.0
 //
 // Standalone: no other extension is required. If this Spotify build has no beat-match engine
 // it still works as an AI queue picker; it just won't blend.
@@ -24,7 +24,7 @@ var djai = (function boot() {
     return { pending: true };
   }
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const M = P?.PlaylistMixingAPI;
   const previewPlayer = M?._transitionAPI?._previewPlayer;
   const canBlend =
@@ -51,6 +51,7 @@ var djai = (function boot() {
     window: 20, // seconds you get to choose before the top pick is used
     autoMix: true, // fire Spotify's native blend into the pick
     mixBars: 0, // target blend length in bars (0 = Auto: longest blend Spotify still rates highly)
+    insane: false, // stretch every handover to the longest blend Spotify will render, not the top-scored one
     maxTempo: 0, // 0 = any tempo change; else reject pairs over this %
     returnToContext: false, // leave Spotify in automix mode after a blend (hand-back is unreliable)
     xfadeAssist: true, // when there is no blend, turn on Spotify's own crossfade for a soft handover
@@ -532,9 +533,15 @@ var djai = (function boot() {
         chosen = below || above;
       }
     } else {
-      const keep = rows.filter((r) => r.score >= bestScore * AUTO_KEEP);
-      const stretch = Math.max(...keep.map((r) => r.bars));
-      chosen = keep.filter((r) => r.bars === stretch).sort((a, b) => b.score - a.score)[0];
+      // Insane: take the single longest blend Spotify will render, even if its score is lower.
+      // That is what turns a handover into a real, overlapping mash-up.
+      if (settings.insane) {
+        chosen = rows.filter((r) => r.bars === longestBars).sort((a, b) => b.score - a.score)[0];
+      } else {
+        const keep = rows.filter((r) => r.score >= bestScore * AUTO_KEEP);
+        const stretch = Math.max(...keep.map((r) => r.bars));
+        chosen = keep.filter((r) => r.bars === stretch).sort((a, b) => b.score - a.score)[0];
+      }
     }
     if (!chosen) return null;
     const preset = chosen.rt.rankedPresets?.[0]?.preset || { id: 0, type: 0 };
@@ -786,13 +793,19 @@ Rules:
     return list.slice(0, 12).map((t, i) => ({ ...t, next: i === 0 }));
   }
 
+  // Below this many queued tracks, discovery may fill the remaining cards. At or above it the
+  // queue alone can fill the panel, so the recommender is not consulted at all.
+  const MIN_QUEUE = 6;
+
   // Wider than the queue: Spotify's recommender for the current context plus a shuffle through
-  // liked songs. Cached briefly per context so a burst of refreshes doesn't hammer the API.
+  // liked songs. This is a fallback, not a source: refresh() only asks for it when the queue is
+  // too thin to fill the cards. Cached briefly per context so the auto-tick doesn't hammer the
+  // API; a forced refresh (the Refresh button or a toggle) bypasses the cache for fresh picks.
   const wideCache = { at: 0, ctx: "", items: [] };
-  async function wideCandidates(st, current) {
+  async function wideCandidates(st, current, force) {
     if (!settings.wideDiscovery) return [];
     const ctx = st?.context?.uri || current.uri;
-    if (wideCache.ctx === ctx && Date.now() - wideCache.at < 45000) return wideCache.items;
+    if (!force && wideCache.ctx === ctx && Date.now() - wideCache.at < 45000) return wideCache.items;
 
     const seen = new Set([current.uri, ...recent]);
     const found = [];
@@ -1123,13 +1136,15 @@ Rules:
     chosen = null;
     deadline = 0;
     lastError = "";
+    render(); // repaint at once: drop the stale cards and mirror the current toggles
     inflight = (async () => {
       const base = await pool(st);
-      // Widen beyond the queue so the picker never runs dry (and never loops on the same few
-      // tracks). Queue entries stay first; discovery fills the rest of the candidate set.
-      const wide = await wideCandidates(st, current);
+      // The queue is the plan: whatever you queued comes first, and the DJ mixes into it. Only
+      // reach past it when the queue is too thin to fill the cards, and then just a few, so the
+      // recommender can't drown out a queue you set on purpose.
+      const wide = base.length < MIN_QUEUE ? await wideCandidates(st, current, force) : [];
       const seen = new Set(base.map((t) => t.uri));
-      const merged = base.concat(wide.filter((t) => !seen.has(t.uri))).slice(0, 16);
+      const merged = base.concat(wide.filter((t) => !seen.has(t.uri)).slice(0, 4)).slice(0, 16);
       const candidates = await enrich(current.uri, merged);
       if (!candidates.length) {
         lastError = base.length ? "nothing blendable from the queue" : "nothing queued after this song";
@@ -1531,8 +1546,10 @@ Rules:
       <div class="bar">
         <label class="chk"><input id="djai-clean" type="checkbox"${settings.cleanMode ? " checked" : ""}>
           mute swears using synced lyrics</label>
+        <label class="chk"><input id="djai-insane" type="checkbox"${settings.insane ? " checked" : ""}>
+          insane mixes (always the longest blend)</label>
       </div>
-      <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s). Clean mode mutes swears from synced lyrics, swapping to a clean release when a song has no timings — it briefly lowers the volume and always restores it.${
+      <div class="foot">Picking a card queues it. Auto-mix blends the top pick on the countdown. Blend length pins the handover: Auto stretches to the longest blend Spotify still rates highly (up to 16 bars \u2248 30s). Insane mixes makes every handover the longest blend Spotify will render, even when a shorter one scores a little better. Clean mode mutes swears from synced lyrics, swapping to a clean release when a song has no timings — it briefly lowers the volume and always restores it.${
         canBlend ? "" : " Blending needs Spotify's beat-match engine."
       } Ctrl+Alt+A reopens this.</div>`;
   }
@@ -1566,6 +1583,7 @@ Rules:
       deadline = 0;
       chosen = null;
       firedFor = "";
+      render();
       refresh(true);
       toast(`Blend: ${settings.mixBars ? settings.mixBars + " bars" : "auto"}`);
     });
@@ -1573,12 +1591,14 @@ Rules:
       settings.xfadeAssist = !!e.target.checked;
       saveSettings();
       if (settings.enabled) (settings.xfadeAssist ? assistOn() : assistOff());
+      render();
       refresh(true);
     });
     host.querySelector("#djai-wide")?.addEventListener("change", (e) => {
       settings.wideDiscovery = !!e.target.checked;
       saveSettings();
       wideCache.at = 0; // drop the cache so the change takes effect immediately
+      render();
       refresh(true);
       toast(settings.wideDiscovery ? "Discovering beyond the queue" : "Queue only");
     });
@@ -1588,7 +1608,20 @@ Rules:
       if (!settings.cleanMode) restoreVolume();
       lyricsCache.clear();
       cleanCache.clear();
+      render();
       toast(settings.cleanMode ? "Clean mode on — muting swears" : "Clean mode off");
+    });
+    host.querySelector("#djai-insane")?.addEventListener("change", (e) => {
+      settings.insane = !!e.target.checked;
+      saveSettings();
+      picks = [];
+      picksFor = "";
+      deadline = 0;
+      chosen = null;
+      firedFor = "";
+      render();
+      refresh(true);
+      toast(settings.insane ? "Insane mixes \u2014 stretching every handover" : "Normal mixes");
     });
     host.querySelector("#djai-save")?.addEventListener("click", () => {
       settings.apiKey = key.value.trim();
@@ -1598,6 +1631,7 @@ Rules:
       picks = [];
       picksFor = "";
       deadline = 0;
+      render();
       refresh(true);
       toast("Saved");
     });
