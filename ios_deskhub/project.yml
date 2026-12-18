@@ -1,0 +1,21 @@
+name: DeskHub
+options:
+  bundleIdPrefix: com.vincent
+  deploymentTarget:
+    iOS: "12.0"
+targets:
+  DeskHub:
+    type: application
+    platform: iOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: DeskHubApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.vincent.deskhub
+        INFOPLIST_FILE: DeskHubApp/Info.plist
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
